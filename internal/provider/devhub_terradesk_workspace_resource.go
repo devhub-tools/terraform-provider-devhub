@@ -388,11 +388,15 @@ func (r *terradeskWorkspaceResource) Create(ctx context.Context, req resource.Cr
 		})
 	}
 
+	valueWos := writeOnlyByKey(config.Secrets, func(secret secretModel) (types.String, types.String) {
+		return secret.Name, secret.ValueWo
+	})
+
 	var secrets []devhub.Secret
-	for index, secret := range plan.Secrets {
+	for _, secret := range plan.Secrets {
 		secrets = append(secrets, devhub.Secret{
 			Name:  secret.Name.ValueString(),
-			Value: writeOnlyOr(secret.Value, config.Secrets[index].ValueWo),
+			Value: writeOnlyItem(secret.Value, valueWos, secret.Name),
 			Raw:   secret.Raw.ValueBool(),
 		})
 	}
@@ -623,12 +627,16 @@ func (r *terradeskWorkspaceResource) Update(ctx context.Context, req resource.Up
 		})
 	}
 
+	valueWos := writeOnlyByKey(config.Secrets, func(secret secretModel) (types.String, types.String) {
+		return secret.Name, secret.ValueWo
+	})
+
 	var secrets []devhub.Secret
-	for index, secret := range plan.Secrets {
+	for _, secret := range plan.Secrets {
 		secrets = append(secrets, devhub.Secret{
 			Id:    secret.Id.ValueString(),
 			Name:  secret.Name.ValueString(),
-			Value: writeOnlyOr(secret.Value, config.Secrets[index].ValueWo),
+			Value: writeOnlyItem(secret.Value, valueWos, secret.Name),
 			Raw:   secret.Raw.ValueBool(),
 		})
 	}

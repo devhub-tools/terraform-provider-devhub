@@ -186,6 +186,44 @@ func TestAccDatabaseResourceUnredactedRunsAllowedOmitted(t *testing.T) {
 	})
 }
 
+func TestAccDatabaseResourceAccessRequestsAllowed(t *testing.T) {
+	name := fmt.Sprintf("database_%s", acctest.RandString(10))
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// restrict_access defaults to true, so requests can be turned on beside it
+			{
+				Config: testAccDatabaseOptionalAttributeConfig(name, "access_requests_allowed = true"),
+				Check:  resource.TestCheckResourceAttr("devhub_querydesk_database.test", "access_requests_allowed", "true"),
+			},
+			// Turning restrict_access off turns requests off on the server, and the state follows
+			// it with no plan left over after the apply
+			{
+				Config: testAccDatabaseOptionalAttributeConfig(name, "restrict_access = false"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("devhub_querydesk_database.test", "restrict_access", "false"),
+					resource.TestCheckResourceAttr("devhub_querydesk_database.test", "access_requests_allowed", "false"),
+				),
+			},
+		},
+	})
+}
+
+// refused while validating the configuration, so it needs no Devhub to run against
+func TestDatabaseResourceAccessRequestsAllowedNeedsRestrictAccess(t *testing.T) {
+	name := fmt.Sprintf("database_%s", acctest.RandString(10))
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      testAccDatabaseOptionalAttributeConfig(name, "restrict_access = false\n  access_requests_allowed = true"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile("access_requests_allowed can only be true when restrict_access is true"),
+			},
+		},
+	})
+}
+
 func TestAccDatabaseResourceAiReadOnly(t *testing.T) {
 	name := fmt.Sprintf("database_%s", acctest.RandString(10))
 	resource.Test(t, resource.TestCase{

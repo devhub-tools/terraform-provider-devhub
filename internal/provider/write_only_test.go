@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -23,6 +24,9 @@ type fakeDevhub struct {
 	nextId   int
 	objects  map[string]map[string]any
 	requests []map[string]any
+	// onWrite, when set, changes a create's or update's response the way the API would,
+	// given the object as it was before (nil on a create)
+	onWrite func(previous, response map[string]any)
 }
 
 func newFakeDevhub(t *testing.T) (*fakeDevhub, string) {
@@ -70,6 +74,10 @@ func (f *fakeDevhub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 
 		response["id"] = id
+
+		if f.onWrite != nil {
+			f.onWrite(f.objects[id], response)
+		}
 
 		for _, key := range []string{"credentials", "secrets", "env_vars"} {
 			items, _ := response[key].([]any)
@@ -131,6 +139,35 @@ func checkRequestCount(fake *fakeDevhub, want int) resource.TestCheckFunc {
 		}
 
 		return nil
+	}
+}
+
+// checkSentItems checks field of each element of key in the last create or
+// update that has key, with nil for an element that leaves the field out.
+func checkSentItems(fake *fakeDevhub, key, field string, want ...any) resource.TestCheckFunc {
+	return func(_ *terraform.State) error {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+
+		for index := len(fake.requests) - 1; index >= 0; index-- {
+			items, ok := fake.requests[index][key].([]any)
+			if !ok {
+				continue
+			}
+
+			got := make([]any, len(items))
+			for i, item := range items {
+				got[i] = item.(map[string]any)[field]
+			}
+
+			if !reflect.DeepEqual(got, want) {
+				return fmt.Errorf("sent %s %s %v, want %v", key, field, got, want)
+			}
+
+			return nil
+		}
+
+		return fmt.Errorf("no create or update sent %s", key)
 	}
 }
 
@@ -296,6 +333,68 @@ resource "devhub_terradesk_workspace" "test" {
 			{
 				Config:   config(""),
 				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// ignore_changes keeps the state's list in the plan while the config has fewer items
+func TestIgnoredWriteOnlyListsUpdate(t *testing.T) {
+	fake, host := newFakeDevhub(t)
+
+	workspace := func(name string, body string) string {
+		return fmt.Sprintf(`
+resource "devhub_terradesk_workspace" "test" {
+  name         = %q
+  repository   = "devhub-tools/devhub"
+  docker_image = "hashicorp/terraform:1.10"
+  %s
+}
+`, name, body)
+	}
+
+	database := func(name string, body string) string {
+		return fmt.Sprintf(`
+resource "devhub_querydesk_database" "test" {
+  name     = %q
+  adapter  = "POSTGRES"
+  hostname = "localhost"
+  database = "postgres"
+  %s
+}
+`, name, body)
+	}
+
+	resource.UnitTest(t, resource.TestCase{
+		TerraformVersionChecks: []tfversion.TerraformVersionCheck{
+			tfversion.SkipBelow(tfversion.Version1_11_0),
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fakeProviderConfig(host) +
+					workspace("before", `secrets = [{ name = "s", value_wo = "v", value_wo_version = 1 }]`) +
+					database("before", `credentials = [
+    { username = "u1", password_wo = "p", password_wo_version = 1, reviews_required = 0 },
+    { username = "u2", password_wo = "p", password_wo_version = 1, reviews_required = 0 },
+  ]`),
+			},
+			{
+				Config: fakeProviderConfig(host) +
+					workspace("after", `lifecycle { ignore_changes = [secrets] }`) +
+					database("after", `
+  credentials = [{ username = "u1", password_wo = "p", password_wo_version = 1, reviews_required = 0 }]
+  lifecycle { ignore_changes = [credentials] }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkRequestCount(fake, 4),
+					// not in the config, so left out and the API keeps the stored value
+					checkSentItems(fake, "secrets", "value", nil),
+					checkSentItems(fake, "credentials", "password", "p", nil),
+					resource.TestCheckResourceAttr("devhub_terradesk_workspace.test", "name", "after"),
+					resource.TestCheckResourceAttr("devhub_terradesk_workspace.test", "secrets.#", "1"),
+					resource.TestCheckResourceAttr("devhub_querydesk_database.test", "name", "after"),
+					resource.TestCheckResourceAttr("devhub_querydesk_database.test", "credentials.#", "2"),
+				),
 			},
 		},
 	})

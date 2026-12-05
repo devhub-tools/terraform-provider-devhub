@@ -3,12 +3,12 @@
 page_title: "devhub_querydesk_database Resource - devhub"
 subcategory: ""
 description: |-
-  Database resource
+  A QueryDesk database. A database added from Google Cloud is managed in QueryDesk, not by this resource: its credentials sign in with IAM and have no password, and Devhub refuses changes to its route.
 ---
 
 # devhub_querydesk_database (Resource)
 
-Database resource
+A QueryDesk database. A database added from Google Cloud is managed in QueryDesk, not by this resource: its credentials sign in with IAM and have no password, and Devhub refuses changes to its route.
 
 ## Example Usage
 
@@ -75,21 +75,24 @@ ephemeral "google_secret_manager_secret_version" "readonly_password" {
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
+- `access_requests_allowed` (Boolean) Set to `true` to let members who can't query the database request temporary access, which a super admin approves or declines. Needs `restrict_access`, and turns off with it. Leaving it out keeps the database's current value, which is `false` for a new database. Against a Devhub without temporary access it reads as null.
 - `ai_enabled` (Boolean) Whether the AI agent may see and query this database. Opt-in, defaults to `false`.
 - `ai_max_rows` (Number) The maximum number of rows a single AI query may return against this database.
-- `ai_read_only` (Boolean) Set to `true` to let the AI agent run only statements that read data on this database. QueryDesk refuses any write before it reaches the database or asks for a review, and on PostgreSQL, MySQL, Oracle, ClickHouse, CockroachDB, TiDB, OceanBase, TimescaleDB, MariaDB, Amazon Redshift and Google AlloyDB the database refuses writes too. SQL Server, MongoDB, StarRocks and Apache Doris have no read-only transaction, so there QueryDesk's check is the only one; on MongoDB, give the AI's credentials only the `read` role. A person's own queries are not affected. Leaving it out keeps the database's current value, which is `false` for databases created before Devhub v3.0.0 and `true` for databases created since. Requires Devhub v3.0.0 or later.
+- `ai_read_only` (Boolean) Set to `true` to let the AI agent run only statements that read data on this database. QueryDesk refuses any write before it reaches the database or asks for a review, and on PostgreSQL, MySQL, Oracle, ClickHouse, CockroachDB, TiDB, OceanBase, TimescaleDB, MariaDB, Amazon Redshift and Google AlloyDB the database refuses writes too. SQL Server, MongoDB, StarRocks and Apache Doris have no read-only transaction, so there QueryDesk's check is the only one; on MongoDB, give the AI's credentials only the `read` role. A user's own queries are not affected. Leaving it out keeps the database's current value, which is `false` for databases created before Devhub v3.0.0 and `true` for databases created since. Requires Devhub v3.0.0 or later.
 - `ai_timeout` (Number) The number of seconds an AI query against this database may run, whichever credential it uses. A whole number of 1 or more. The AI agent cannot change it, and a credential's `timeout` has no bearing on it. Defaults to `10`.
 - `auth_source` (String) `MONGODB` only. The database the credentials authenticate against, `admin` for most deployments. Leave unset to authenticate against `database`. Requires Devhub v3.0.0 or later.
+- `bundled_ca` (String) A server CA that ships with Devhub: `amazon_rds`, `supabase` or `public_roots`, the certificate authorities the Devhub install's operating system trusts. Used only when `cacertfile` is empty. Leaving it out keeps the database's current value. Requires Devhub v3.2.0 or later.
 - `cacertfile` (String, Sensitive) The server ca cert to use with ssl connections, `ssl` must be set to `true`.
 - `certfile` (String, Sensitive) The client cert to use with ssl connections, `ssl` must be set to `true`.
-- `connection_parameters` (Attributes List) Names and values sent to the server when a connection opens, which Postgres calls startup parameters, in this order. They apply to every credential: Test Connection, queries and proxy sessions. Only a `POSTGRES` database sends them. A name can't be `user` or `database`. Leaving this unset, or setting it to an empty list, removes any the database has. (see [below for nested schema](#nestedatt--connection_parameters))
+- `connection_parameters` (Attributes List) Names and values sent to the server when a connection opens, which Postgres calls startup parameters, in this order. They apply to every credential: Test Connection and queries. Only a `POSTGRES` database sends them. A name can't be `user` or `database`. Leaving this unset, or setting it to an empty list, removes any the database has. (see [below for nested schema](#nestedatt--connection_parameters))
 - `group` (String) The group this database belongs to, used for UI grouping.
+- `hosting_provider` (String) The managed service the database runs on, such as `amazon_rds`. Set from `hostname` when left out, and kept when `hostname` matches no provider. Setting it changes no SSL setting. Requires Devhub v3.2.0 or later.
 - `keyfile` (String, Sensitive) The client key to use with ssl connections, `ssl` must be set to `true`. Conflicts with `keyfile_wo`.
 - `keyfile_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only `keyfile`, never stored in plan or state, so it can come from an ephemeral resource. Bump `keyfile_wo_version` to send a new value. Requires Terraform 1.11 or later.
 - `keyfile_wo_version` (Number) Change this to send the current `keyfile_wo` to Devhub. Terraform can't see a change to a write-only value, so without it a rotated key only goes out with the next change to this database.
 - `port` (Number) The port to connect to the database on, if not specified the default port for the database type will be used.
 - `replica_set` (String) `MONGODB` only. The replica set's name. A query asks `hostname` for the set's primary and runs there. Ignored behind a `tunnel_id`. Requires Devhub v3.0.0 or later.
-- `restrict_access` (Boolean) Whether access to this databases should be explicitly granted to users or if any authenticated user can access it.
+- `restrict_access` (Boolean) Whether access to this database should be explicitly granted to users or if any authenticated user can access it. Setting it to `false` removes the database's temporary access and turns access requests off.
 - `review_bypass_allowed` (Boolean) Set to `true` to let a super admin run their own query that hasn't met the `reviews_required` on its credential, by explicitly acknowledging the override. Only a super admin can, holding approve on the database is not enough, and every bypass is recorded against the query, shown in the audit log, and posted to `slack_channel`. Defaults to `false`.
 - `schema_sampling` (Boolean) `MONGODB` only. Whether each schema sync reads field names and types from up to 1,000 sampled documents per collection. Set to `false` to read them from each collection's `$jsonSchema` validator instead, so no document is read. Data protection policies are built on the fields this finds. Leaving it out keeps the database's current value, which is `true` for a new database. Requires Devhub v3.0.0 or later.
 - `slack_channel` (String) The slack channel to send query request notifications to.
@@ -97,7 +100,7 @@ ephemeral "google_secret_manager_secret_version" "readonly_password" {
 - `ssl` (Boolean) Set to `true` to turn on ssl connections for this database.
 - `tunnel_id` (String) The id of the Tunnel Devhub uses to reach the database.
 - `unredacted_runs_allowed` (Boolean) Set to `true` to let members ask to run one of their own queries once with nothing redacted. Each request needs at least one peer review and changes no data protection policy. Leaving it out keeps the database's current value, which is `true` for databases created before Devhub v2.46.0 and `false` for databases created since. Requires Devhub v2.46.0 or later.
-- `verify_server_hostname` (Boolean) Set to `true` to also verify that the server certificate matches the `hostname` being connected to (Postgres `sslmode=verify-full`). Requires `cacertfile`; without it the connection is encrypt-only and nothing is verified. Leave `false` for managed services that present a certificate not matching the endpoint hostname.
+- `verify_server_hostname` (Boolean) Set to `true` to also verify that the server certificate matches the `hostname` being connected to (Postgres `sslmode=verify-full`). Requires `cacertfile` or `bundled_ca`; without either the connection is encrypt-only and nothing is verified. Leave `false` for managed services that present a certificate not matching the endpoint hostname, such as Cloud SQL.
 
 ### Read-Only
 

@@ -12,11 +12,17 @@ type Database struct {
 	Keyfile              string `json:"keyfile"`
 	Certfile             string `json:"certfile"`
 	VerifyServerHostname bool   `json:"verify_server_hostname"`
-	RestrictAccess       bool   `json:"restrict_access"`
-	ReviewBypassAllowed  bool   `json:"review_bypass_allowed"`
+	// Pointers so an unset value is left out: the API then recognizes the provider from
+	// the hostname and leaves the shipped CA as it is.
+	HostingProvider     *string `json:"hosting_provider,omitempty"`
+	BundledCa           *string `json:"bundled_ca,omitempty"`
+	RestrictAccess      bool    `json:"restrict_access"`
+	ReviewBypassAllowed bool    `json:"review_bypass_allowed"`
 	// A pointer so an unset value is left out of the request, which keeps the database's
 	// own value, and so an app that predates the setting reads as absent.
-	UnredactedRunsAllowed *bool  `json:"unredacted_runs_allowed,omitempty"`
+	UnredactedRunsAllowed *bool `json:"unredacted_runs_allowed,omitempty"`
+	// A pointer for the same reason as UnredactedRunsAllowed
+	AccessRequestsAllowed *bool  `json:"access_requests_allowed,omitempty"`
 	Group                 string `json:"group"`
 	SlackChannel          string `json:"slack_channel"`
 	TunnelId              string `json:"tunnel_id"`
@@ -42,13 +48,13 @@ type ConnectionParameter struct {
 }
 
 type DatabaseCredential struct {
-	Id                string `json:"id"`
-	Username          string `json:"username"`
-	Password          string `json:"password"`
-	ReviewsRequired   int    `json:"reviews_required"`
-	DefaultCredential bool   `json:"default_credential"`
-	AiAllowed         bool   `json:"ai_allowed"`
-	Timeout           *int64 `json:"timeout"`
+	Id                string  `json:"id"`
+	Username          string  `json:"username"`
+	Password          *string `json:"password,omitempty"` // nil keeps the stored one
+	ReviewsRequired   int     `json:"reviews_required"`
+	DefaultCredential bool    `json:"default_credential"`
+	AiAllowed         bool    `json:"ai_allowed"`
+	Timeout           *int64  `json:"timeout"`
 }
 
 type TerradeskWorkspace struct {
@@ -99,10 +105,10 @@ type TriggerPath struct {
 }
 
 type Secret struct {
-	Id    string `json:"id"`
-	Name  string `json:"name"`
-	Value string `json:"value"`
-	Raw   bool   `json:"raw"`
+	Id    string  `json:"id"`
+	Name  string  `json:"name"`
+	Value *string `json:"value,omitempty"` // nil keeps the stored one
+	Raw   bool    `json:"raw"`
 }
 
 type Workflow struct {

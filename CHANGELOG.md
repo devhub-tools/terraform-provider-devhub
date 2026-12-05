@@ -1,3 +1,18 @@
+## 3.2.0 (December 5, 2026)
+
+FEATURES:
+
+* resource/devhub_querydesk_database: add `hosting_provider`, the managed service the database runs on, set from `hostname` when left out and kept when `hostname` matches no provider, and `bundled_ca`, a server CA that ships with Devhub, used when `cacertfile` is empty. Leaving either out sends nothing. Requires Devhub v3.2.0 or later.
+* resource/devhub_querydesk_database: add `access_requests_allowed`, which lets members who can't query the database request temporary access. It needs `restrict_access`, and a configuration that sets it to `true` beside `restrict_access = false` is refused before any call.
+
+BUG FIXES:
+
+* resource/devhub_terradesk_workspace, resource/devhub_querydesk_database: an update no longer crashes the provider with "index out of range" when `lifecycle { ignore_changes }` covers `secrets` or `credentials`. A secret or credential missing from the configuration keeps the value stored in Devhub, and write-only values now match their item by `name` or `username` instead of list position.
+
+NOTES:
+
+* resource/devhub_querydesk_database: setting `restrict_access` to `false` now removes the database's temporary access and turns access requests off.
+
 ## 3.1.2 (November 9, 2026)
 
 FEATURES:

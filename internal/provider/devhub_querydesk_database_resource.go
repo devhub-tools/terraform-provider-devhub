@@ -28,9 +28,10 @@ import (
 
 // Ensure provider defined types fully satisfy framework interfaces.
 var (
-	_ resource.Resource                = &databaseResource{}
-	_ resource.ResourceWithConfigure   = &databaseResource{}
-	_ resource.ResourceWithImportState = &databaseResource{}
+	_ resource.Resource                   = &databaseResource{}
+	_ resource.ResourceWithConfigure      = &databaseResource{}
+	_ resource.ResourceWithImportState    = &databaseResource{}
+	_ resource.ResourceWithValidateConfig = &databaseResource{}
 )
 
 func DatabaseResource() resource.Resource {
@@ -52,9 +53,12 @@ type databaseResourceModel struct {
 	KeyfileWoVersion      types.Int64                `tfsdk:"keyfile_wo_version"`
 	Certfile              types.String               `tfsdk:"certfile"`
 	VerifyServerHostname  types.Bool                 `tfsdk:"verify_server_hostname"`
+	HostingProvider       types.String               `tfsdk:"hosting_provider"`
+	BundledCa             types.String               `tfsdk:"bundled_ca"`
 	RestrictAccess        types.Bool                 `tfsdk:"restrict_access"`
 	ReviewBypassAllowed   types.Bool                 `tfsdk:"review_bypass_allowed"`
 	UnredactedRunsAllowed types.Bool                 `tfsdk:"unredacted_runs_allowed"`
+	AccessRequestsAllowed types.Bool                 `tfsdk:"access_requests_allowed"`
 	Group                 types.String               `tfsdk:"group"`
 	SlackChannel          types.String               `tfsdk:"slack_channel"`
 	TunnelId              types.String               `tfsdk:"tunnel_id"`
@@ -99,7 +103,8 @@ func (r *databaseResource) Metadata(_ context.Context, req resource.MetadataRequ
 func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		// This description is used by the documentation generator and the language server.
-		MarkdownDescription: "Database resource",
+		MarkdownDescription: "A QueryDesk database. A database added from Google Cloud is managed in QueryDesk, not by this resource: " +
+			"its credentials sign in with IAM and have no password, and Devhub refuses changes to its route.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -167,13 +172,38 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				Sensitive:           true,
 			},
 			"verify_server_hostname": schema.BoolAttribute{
-				MarkdownDescription: "Set to `true` to also verify that the server certificate matches the `hostname` being connected to (Postgres `sslmode=verify-full`). Requires `cacertfile`; without it the connection is encrypt-only and nothing is verified. Leave `false` for managed services that present a certificate not matching the endpoint hostname.",
+				MarkdownDescription: "Set to `true` to also verify that the server certificate matches the `hostname` being connected to (Postgres `sslmode=verify-full`). Requires `cacertfile` or `bundled_ca`; without either the connection is encrypt-only and nothing is verified. Leave `false` for managed services that present a certificate not matching the endpoint hostname, such as Cloud SQL.",
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
 			},
+			"hosting_provider": schema.StringAttribute{
+				MarkdownDescription: "The managed service the database runs on, such as `amazon_rds`. Set from `hostname` when left out, and kept when `hostname` matches no provider. Setting it changes no SSL setting. Requires Devhub v3.2.0 or later.",
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.String{
+					useStateUnlessAddressChanges{},
+				},
+				Validators: []validator.String{
+					stringvalidator.OneOf(
+						"amazon_rds", "google_cloud_sql", "google_alloydb", "azure", "neon", "supabase", "planetscale",
+						"cockroach_cloud", "tidb_cloud", "aiven", "digitalocean", "render", "railway", "heroku",
+					),
+				},
+			},
+			"bundled_ca": schema.StringAttribute{
+				MarkdownDescription: "A server CA that ships with Devhub: `amazon_rds`, `supabase` or `public_roots`, the certificate authorities the Devhub install's operating system trusts. Used only when `cacertfile` is empty. Leaving it out keeps the database's current value. Requires Devhub v3.2.0 or later.",
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.String{
+					stringvalidator.OneOf("amazon_rds", "supabase", "public_roots"),
+				},
+			},
 			"restrict_access": schema.BoolAttribute{
-				MarkdownDescription: "Whether access to this databases should be explicitly granted to users or if any authenticated user can access it.",
+				MarkdownDescription: "Whether access to this database should be explicitly granted to users or if any authenticated user can access it. Setting it to `false` removes the database's temporary access and turns access requests off.",
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(true),
@@ -193,6 +223,13 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.UseStateForUnknown(),
 				},
+			},
+			// No UseStateForUnknown: the server turns it off with restrict_access, so the value
+			// after an apply is the server's, never a mismatch with the state before it.
+			"access_requests_allowed": schema.BoolAttribute{
+				MarkdownDescription: "Set to `true` to let members who can't query the database request temporary access, which a super admin approves or declines. Needs `restrict_access`, and turns off with it. Leaving it out keeps the database's current value, which is `false` for a new database. Against a Devhub without temporary access it reads as null.",
+				Optional:            true,
+				Computed:            true,
 			},
 			"group": schema.StringAttribute{
 				MarkdownDescription: "The group this database belongs to, used for UI grouping.",
@@ -215,7 +252,7 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 			// No default, as for unredacted_runs_allowed: a static one would flip a database
 			// that existed before this attribute did.
 			"ai_read_only": schema.BoolAttribute{
-				MarkdownDescription: "Set to `true` to let the AI agent run only statements that read data on this database. QueryDesk refuses any write before it reaches the database or asks for a review, and on PostgreSQL, MySQL, Oracle, ClickHouse, CockroachDB, TiDB, OceanBase, TimescaleDB, MariaDB, Amazon Redshift and Google AlloyDB the database refuses writes too. SQL Server, MongoDB, StarRocks and Apache Doris have no read-only transaction, so there QueryDesk's check is the only one; on MongoDB, give the AI's credentials only the `read` role. A person's own queries are not affected. Leaving it out keeps the database's current value, which is `false` for databases created before Devhub v3.0.0 and `true` for databases created since. Requires Devhub v3.0.0 or later.",
+				MarkdownDescription: "Set to `true` to let the AI agent run only statements that read data on this database. QueryDesk refuses any write before it reaches the database or asks for a review, and on PostgreSQL, MySQL, Oracle, ClickHouse, CockroachDB, TiDB, OceanBase, TimescaleDB, MariaDB, Amazon Redshift and Google AlloyDB the database refuses writes too. SQL Server, MongoDB, StarRocks and Apache Doris have no read-only transaction, so there QueryDesk's check is the only one; on MongoDB, give the AI's credentials only the `read` role. A user's own queries are not affected. Leaving it out keeps the database's current value, which is `false` for databases created before Devhub v3.0.0 and `true` for databases created since. Requires Devhub v3.0.0 or later.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers: []planmodifier.Bool{
@@ -259,7 +296,7 @@ func (r *databaseResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				},
 			},
 			"connection_parameters": schema.ListNestedAttribute{
-				MarkdownDescription: "Names and values sent to the server when a connection opens, which Postgres calls startup parameters, in this order. They apply to every credential: Test Connection, queries and proxy sessions. Only a `POSTGRES` database sends them. A name can't be `user` or `database`. Leaving this unset, or setting it to an empty list, removes any the database has.",
+				MarkdownDescription: "Names and values sent to the server when a connection opens, which Postgres calls startup parameters, in this order. They apply to every credential: Test Connection and queries. Only a `POSTGRES` database sends them. A name can't be `user` or `database`. Leaving this unset, or setting it to an empty list, removes any the database has.",
 				Optional:            true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
@@ -359,6 +396,8 @@ func hydrateModelFromDatabase(model *databaseResourceModel, database *devhub.Dat
 	model.Database = types.StringValue(database.Database)
 	model.Ssl = types.BoolValue(database.Ssl)
 	model.VerifyServerHostname = types.BoolValue(database.VerifyServerHostname)
+	model.HostingProvider = types.StringPointerValue(database.HostingProvider)
+	model.BundledCa = types.StringPointerValue(database.BundledCa)
 	model.RestrictAccess = types.BoolValue(database.RestrictAccess)
 	model.ReviewBypassAllowed = types.BoolValue(database.ReviewBypassAllowed)
 	model.AiEnabled = types.BoolValue(database.AiEnabled)
@@ -369,6 +408,11 @@ func hydrateModelFromDatabase(model *databaseResourceModel, database *devhub.Dat
 	model.UnredactedRunsAllowed = types.BoolNull()
 	if database.UnredactedRunsAllowed != nil {
 		model.UnredactedRunsAllowed = types.BoolValue(*database.UnredactedRunsAllowed)
+	}
+
+	model.AccessRequestsAllowed = types.BoolNull()
+	if database.AccessRequestsAllowed != nil {
+		model.AccessRequestsAllowed = types.BoolValue(*database.AccessRequestsAllowed)
 	}
 
 	model.AiReadOnly = types.BoolNull()
@@ -472,9 +516,99 @@ func writeOnlyOr(plain types.String, writeOnly types.String) string {
 	return plain.ValueString()
 }
 
+// stringFromConfig is the value the configuration sets for attribute, or nil when it
+// sets none, for the same reason as boolFromConfig.
+func stringFromConfig(ctx context.Context, config tfsdk.Config, attribute string, diags *diag.Diagnostics) *string {
+	var configured types.String
+	diags.Append(config.GetAttribute(ctx, path.Root(attribute), &configured)...)
+
+	if configured.IsNull() || configured.IsUnknown() {
+		return nil
+	}
+
+	value := configured.ValueString()
+	return &value
+}
+
+// useStateUnlessAddressChanges plans hosting_provider as it is in state while hostname and
+// adapter stay the same. Either changing can bring Devhub to recognize another provider,
+// so then it is left unknown until the apply.
+type useStateUnlessAddressChanges struct{}
+
+func (m useStateUnlessAddressChanges) Description(_ context.Context) string {
+	return "Keeps the prior state's value unless hostname or adapter changes."
+}
+
+func (m useStateUnlessAddressChanges) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m useStateUnlessAddressChanges) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.StateValue.IsNull() || !req.PlanValue.IsUnknown() || req.ConfigValue.IsUnknown() {
+		return
+	}
+
+	for _, attribute := range []string{"hostname", "adapter"} {
+		var planned, prior types.String
+		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(attribute), &planned)...)
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(attribute), &prior)...)
+
+		if !planned.Equal(prior) {
+			return
+		}
+	}
+
+	resp.PlanValue = req.StateValue
+}
+
+// writeOnlyByKey maps each config list item's key to its write-only value. A
+// plan item is matched by key, not index: under ignore_changes the plan keeps
+// the state's list, which can differ from the config's.
+func writeOnlyByKey[T any](items []T, pair func(T) (key types.String, writeOnly types.String)) map[string]types.String {
+	values := make(map[string]types.String, len(items))
+	for _, item := range items {
+		key, writeOnly := pair(item)
+		values[key.ValueString()] = writeOnly
+	}
+
+	return values
+}
+
+// writeOnlyItem is writeOnlyOr for a list item, nil when the config doesn't
+// have the item and the state holds no plain value, so the API keeps the stored one.
+func writeOnlyItem(plain types.String, writeOnlys map[string]types.String, key types.String) *string {
+	writeOnly, configured := writeOnlys[key.ValueString()]
+	if !configured && plain.IsNull() {
+		return nil
+	}
+
+	value := writeOnlyOr(plain, writeOnly)
+	return &value
+}
+
 // boolFromConfig is the value the configuration sets for attribute, or nil when it
 // sets none. The plan can't answer that. With the attribute omitted it holds the
 // state's value, and sending that back would be the provider deciding the setting.
+// ValidateConfig refuses requests on a database open to all before any call, as the server would.
+func (r *databaseResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var data databaseResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// restrict_access defaults to true, so only one set to false refuses requests
+	restrictOff := !data.RestrictAccess.IsNull() && !data.RestrictAccess.IsUnknown() && !data.RestrictAccess.ValueBool()
+
+	if !data.AccessRequestsAllowed.IsUnknown() && data.AccessRequestsAllowed.ValueBool() && restrictOff {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("access_requests_allowed"),
+			"Needs restrict_access",
+			"access_requests_allowed can only be true when restrict_access is true.",
+		)
+	}
+}
+
 func boolFromConfig(ctx context.Context, config tfsdk.Config, attribute string, diags *diag.Diagnostics) *bool {
 	var configured types.Bool
 	diags.Append(config.GetAttribute(ctx, path.Root(attribute), &configured)...)
@@ -497,7 +631,10 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 	}
 
 	unredactedRunsAllowed := boolFromConfig(ctx, req.Config, "unredacted_runs_allowed", &resp.Diagnostics)
+	accessRequestsAllowed := boolFromConfig(ctx, req.Config, "access_requests_allowed", &resp.Diagnostics)
 	aiReadOnly := boolFromConfig(ctx, req.Config, "ai_read_only", &resp.Diagnostics)
+	hostingProvider := stringFromConfig(ctx, req.Config, "hosting_provider", &resp.Diagnostics)
+	bundledCa := stringFromConfig(ctx, req.Config, "bundled_ca", &resp.Diagnostics)
 	schemaSampling := boolFromConfig(ctx, req.Config, "schema_sampling", &resp.Diagnostics)
 
 	// write-only values are null in the plan, only the config has them
@@ -507,8 +644,12 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 		return
 	}
 
+	passwordWos := writeOnlyByKey(config.Credentials, func(credential databaseCredentialModel) (types.String, types.String) {
+		return credential.Username, credential.PasswordWo
+	})
+
 	var credentials []devhub.DatabaseCredential
-	for index, credential := range plan.Credentials {
+	for _, credential := range plan.Credentials {
 		var timeout *int64
 		if !credential.Timeout.IsNull() {
 			timeoutValue := credential.Timeout.ValueInt64()
@@ -517,7 +658,7 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 
 		credentials = append(credentials, devhub.DatabaseCredential{
 			Username:          credential.Username.ValueString(),
-			Password:          writeOnlyOr(credential.Password, config.Credentials[index].PasswordWo),
+			Password:          writeOnlyItem(credential.Password, passwordWos, credential.Username),
 			ReviewsRequired:   int(credential.ReviewsRequired.ValueInt64()),
 			DefaultCredential: credential.DefaultCredential.ValueBool(),
 			AiAllowed:         credential.AiAllowed.ValueBool(),
@@ -542,9 +683,12 @@ func (r *databaseResource) Create(ctx context.Context, req resource.CreateReques
 		Keyfile:               writeOnlyOr(plan.Keyfile, config.KeyfileWo),
 		Certfile:              plan.Certfile.ValueString(),
 		VerifyServerHostname:  plan.VerifyServerHostname.ValueBool(),
+		HostingProvider:       hostingProvider,
+		BundledCa:             bundledCa,
 		RestrictAccess:        plan.RestrictAccess.ValueBool(),
 		ReviewBypassAllowed:   plan.ReviewBypassAllowed.ValueBool(),
 		UnredactedRunsAllowed: unredactedRunsAllowed,
+		AccessRequestsAllowed: accessRequestsAllowed,
 		Group:                 plan.Group.ValueString(),
 		SlackChannel:          plan.SlackChannel.ValueString(),
 		TunnelId:              plan.TunnelId.ValueString(),
@@ -624,7 +768,10 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 	}
 
 	unredactedRunsAllowed := boolFromConfig(ctx, req.Config, "unredacted_runs_allowed", &resp.Diagnostics)
+	accessRequestsAllowed := boolFromConfig(ctx, req.Config, "access_requests_allowed", &resp.Diagnostics)
 	aiReadOnly := boolFromConfig(ctx, req.Config, "ai_read_only", &resp.Diagnostics)
+	hostingProvider := stringFromConfig(ctx, req.Config, "hosting_provider", &resp.Diagnostics)
+	bundledCa := stringFromConfig(ctx, req.Config, "bundled_ca", &resp.Diagnostics)
 	schemaSampling := boolFromConfig(ctx, req.Config, "schema_sampling", &resp.Diagnostics)
 
 	// write-only values are null in the plan, only the config has them
@@ -634,8 +781,12 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 
+	passwordWos := writeOnlyByKey(config.Credentials, func(credential databaseCredentialModel) (types.String, types.String) {
+		return credential.Username, credential.PasswordWo
+	})
+
 	var credentials []devhub.DatabaseCredential
-	for index, credential := range plan.Credentials {
+	for _, credential := range plan.Credentials {
 		var timeout *int64
 		if !credential.Timeout.IsNull() {
 			timeoutValue := credential.Timeout.ValueInt64()
@@ -645,7 +796,7 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 		credentials = append(credentials, devhub.DatabaseCredential{
 			Id:                credential.Id.ValueString(),
 			Username:          credential.Username.ValueString(),
-			Password:          writeOnlyOr(credential.Password, config.Credentials[index].PasswordWo),
+			Password:          writeOnlyItem(credential.Password, passwordWos, credential.Username),
 			ReviewsRequired:   int(credential.ReviewsRequired.ValueInt64()),
 			DefaultCredential: credential.DefaultCredential.ValueBool(),
 			AiAllowed:         credential.AiAllowed.ValueBool(),
@@ -670,9 +821,12 @@ func (r *databaseResource) Update(ctx context.Context, req resource.UpdateReques
 		Keyfile:               writeOnlyOr(plan.Keyfile, config.KeyfileWo),
 		Certfile:              plan.Certfile.ValueString(),
 		VerifyServerHostname:  plan.VerifyServerHostname.ValueBool(),
+		HostingProvider:       hostingProvider,
+		BundledCa:             bundledCa,
 		RestrictAccess:        plan.RestrictAccess.ValueBool(),
 		ReviewBypassAllowed:   plan.ReviewBypassAllowed.ValueBool(),
 		UnredactedRunsAllowed: unredactedRunsAllowed,
+		AccessRequestsAllowed: accessRequestsAllowed,
 		Group:                 plan.Group.ValueString(),
 		SlackChannel:          plan.SlackChannel.ValueString(),
 		TunnelId:              plan.TunnelId.ValueString(),
